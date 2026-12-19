@@ -51,8 +51,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS reservations_stripe_session_unique ON reservat
 `);
 ready.catch(()=>console.error('Initialisation calendrier impossible'));
 function auth(req,res,next){const actual=Buffer.from(String(req.headers['x-calendar-token']||''));const expected=Buffer.from(process.env.CALENDAR_API_TOKEN||'');if(!expected.length||actual.length!==expected.length||!crypto.timingSafeEqual(actual,expected))return res.status(401).json({error:'Non autorisé'});next();}
-async function external(n,{strict=false}={}){
- let failed=false;const result=await Promise.all(sources[n].map(async({source,url})=>{
+
+async function external(n,{strict=false,excludeSource=null}={}){
+
+ 
+let failed=false;const result=await Promise.all(sources[n].filter(({source})=>source!==excludeSource).map(async({source,url})=>{
+
   try{
    if(!url)throw new Error('Source non configurée');
    const response=await fetch(url,{timeout:12000,size:5*1024*1024,headers:{'User-Agent':'LIVABLOM Calendar','Accept':'text/calendar','Cache-Control':'no-cache'}});
@@ -84,12 +88,55 @@ async function internal(n,db=pool){
 async function all(n){await ready;return (await external(n)).concat(await internal(n));}
 function fail(res,e){console.error('Calendrier:',e.message);return res.status(e.status||503).json({error:e.status===409?'dates_unavailable':'availability_unavailable',message:e.message});}
 app.get('/api/reservations/:logement',async(req,res)=>{try{res.json(await all(housing(req.params.logement)));}catch(e){fail(res,e);}});
-app.get('/ical/:logement.ics',async(req,res)=>{try{
- const n=housing(req.params.logement),events=await all(n),cal=icalGen({name:`Calendrier ${n} - LIVABLŌM`});
- const seen=new Set();for(const e of events){const key=e.start+'/'+e.end;if(seen.has(key))continue;seen.add(key);cal.createEvent({id:`livablom-${n}-${crypto.createHash('sha256').update(key).digest('hex')}@calendar-proxy`,start:new Date(e.start+'T00:00:00Z'),end:new Date(e.end+'T00:00:00Z'),allDay:true,summary:'Réservé'});}
+
+function sendCalendar(res,n,events){
+ const cal=icalGen({name:`Calendrier ${n} - LIVABLŌM`});
+ const seen=new Set();
+
+ for(const e of events){
+  const key=e.start+'/'+e.end;
+  if(seen.has(key))continue;
+  seen.add(key);
+
+  cal.createEvent({
+   id:`livablom-${n}-${crypto.createHash('sha256').update(key).digest('hex')}@calendar-proxy`,
+   start:new Date(e.start+'T00:00:00Z'),
+   end:new Date(e.end+'T00:00:00Z'),
+   allDay:true,
+   summary:'Réservé'
+  });
+ }
+
  res.type('text/calendar').send(cal.toString());
-}catch(e){fail(res,e);}});
-// Le verrou en base protège aussi contre deux requêtes sur plusieurs instances Railway.
+}
+
+// Calendriers spécifiques pour Booking et Airbnb.
+app.get('/ical/:logement-:destination.ics',async(req,res)=>{
+ try{
+  const n=housing(req.params.logement);
+  const destination=normalize(req.params.destination);
+
+  if(!['BOOKING','AIRBNB'].includes(destination)){
+   throw Object.assign(new Error('Destination inconnue'),{status:400});
+  }
+
+  await ready;
+  const events=(await external(n,{excludeSource:destination}))
+   .concat(await internal(n));
+
+  sendCalendar(res,n,events);
+ }catch(e){fail(res,e);}
+});
+
+// Ancien calendrier conservé pendant la transition.
+app.get('/ical/:logement.ics',async(req,res)=>{
+ try{
+  const n=housing(req.params.logement);
+  const events=await all(n);
+  sendCalendar(res,n,events);
+ }catch(e){fail(res,e);}
+});
+
 app.post('/api/holds',auth,async(req,res)=>{
  let db;try{
   await ready;const n=housing(req.body.logement),[start,end]=range(req.body.startDate,req.body.endDate);
